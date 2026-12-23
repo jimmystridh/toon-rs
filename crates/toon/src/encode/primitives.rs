@@ -113,6 +113,10 @@ pub fn needs_quotes(s: &str, delim: Delimiter) -> bool {
     if s.chars().any(|c| c == '"' || c == '\\' || is_control(c)) {
         return true;
     }
+    // Decoders that still read tables from before v3.0 would take it for a header
+    if crate::decode::scanner::is_legacy_table_header(s) {
+        return true;
+    }
     if looks_like_literal(s) {
         return true;
     }
@@ -200,4 +204,12 @@ pub fn format_null() -> &'static str {
 
 pub fn format_f64(f: f64) -> String {
     format_canonical_f64(f)
+}
+
+#[cfg(feature = "json")]
+pub fn format_number(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(f) if n.is_f64() => format_f64(f),
+        _ => n.to_string(),
+    }
 }

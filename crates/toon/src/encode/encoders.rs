@@ -29,7 +29,7 @@ pub fn encode_value(
     match value {
         Value::Null => w.line(indent, primitives::format_null()),
         Value::Bool(b) => w.line(indent, primitives::format_bool(*b)),
-        Value::Number(n) => w.line(indent, &n.to_string()),
+        Value::Number(n) => w.line(indent, &primitives::format_number(n)),
         Value::String(s) => {
             let fs = primitives::format_string(s, opts.delimiter);
             w.line(indent, &fs)
@@ -42,24 +42,29 @@ pub fn encode_value(
                 // Empty object: just key: with nothing following
                 // (when nested, the parent emits "key:" and this produces no additional lines)
             } else {
-                for (k, v) in obj {
-                    encode_object_field_internal(k, v, w, opts, indent)?;
-                }
+                encode_object_fields(obj.iter(), &obj_keys(obj), w, opts, indent)?;
             }
         }
     }
     Ok(())
 }
 
-/// Encode an object field (key-value pair) - internal version without sibling context
-fn encode_object_field_internal(
-    key: &str,
-    value: &Value,
+fn obj_keys(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    obj.keys().cloned().collect()
+}
+
+/// Encode some fields of an object whose keys are `sibling_keys`
+fn encode_object_fields<'a>(
+    fields: impl Iterator<Item = (&'a String, &'a Value)>,
+    sibling_keys: &[String],
     w: &mut LineWriter,
     opts: &Options,
     indent: usize,
 ) -> Result<()> {
-    encode_object_field_with_context(key, value, w, opts, indent, None)
+    for (key, value) in fields {
+        encode_object_field_with_siblings(key, value, w, opts, indent, sibling_keys)?;
+    }
+    Ok(())
 }
 
 /// Encode an object field (key-value pair) - public API for streaming serializer
@@ -137,7 +142,7 @@ fn encode_object_field_with_context(
     match value {
         Value::Null => w.line_kv(indent, &key_fmt, primitives::format_null()),
         Value::Bool(b) => w.line_kv(indent, &key_fmt, primitives::format_bool(*b)),
-        Value::Number(n) => w.line_kv(indent, &key_fmt, &n.to_string()),
+        Value::Number(n) => w.line_kv(indent, &key_fmt, &primitives::format_number(n)),
         Value::String(s) => w.line_kv(
             indent,
             &key_fmt,
@@ -327,7 +332,7 @@ fn encode_folded_value(
     match value {
         Value::Null => w.line_kv(indent, folded_key, primitives::format_null()),
         Value::Bool(b) => w.line_kv(indent, folded_key, primitives::format_bool(*b)),
-        Value::Number(n) => w.line_kv(indent, folded_key, &n.to_string()),
+        Value::Number(n) => w.line_kv(indent, folded_key, &primitives::format_number(n)),
         Value::String(s) => w.line_kv(
             indent,
             folded_key,
@@ -513,7 +518,7 @@ fn encode_list_item(item: &Value, w: &mut LineWriter, opts: &Options, indent: us
     match item {
         Value::Null => w.line_list_item(indent, primitives::format_null()),
         Value::Bool(b) => w.line_list_item(indent, primitives::format_bool(*b)),
-        Value::Number(n) => w.line_list_item(indent, &n.to_string()),
+        Value::Number(n) => w.line_list_item(indent, &primitives::format_number(n)),
         Value::String(s) => w.line_list_item(indent, &primitives::format_string(s, opts.delimiter)),
         Value::Array(inner) => {
             // Array of arrays: - [M]: v1,v2 or - [M]: with nested
@@ -605,7 +610,7 @@ fn encode_list_item_object(
             );
             w.line_list_item(indent, &header);
 
-            // Rows at depth+2 (indent + 4 relative to list item indent)
+            // Rows at depth+2
             for item in items {
                 let inner_obj = item.as_object().unwrap();
                 let cells: Vec<String> = keys
@@ -616,13 +621,11 @@ fn encode_list_item_object(
                     })
                     .collect();
                 let row = join_with_delim(&cells, dch);
-                w.line(indent + 4, &row);
+                w.line(indent + 2 * opts.indent, &row);
             }
 
             // Other fields at depth+1 (indent + opts.indent)
-            for (k, v) in iter {
-                encode_object_field(k, v, w, opts, indent + opts.indent)?;
-            }
+            encode_object_fields(iter, &obj_keys(obj), w, opts, indent + opts.indent)?;
             return Ok(());
         }
     }
@@ -637,7 +640,10 @@ fn encode_list_item_object(
             indent,
             &format!("- {}: {}", first_key_fmt, primitives::format_bool(*b)),
         ),
-        Value::Number(n) => w.line(indent, &format!("- {}: {}", first_key_fmt, n)),
+        Value::Number(n) => w.line(
+            indent,
+            &format!("- {}: {}", first_key_fmt, primitives::format_number(n)),
+        ),
         Value::String(s) => {
             let v = primitives::format_string(s, opts.delimiter);
             w.line(indent, &format!("- {}: {}", first_key_fmt, v));
@@ -681,25 +687,24 @@ fn encode_list_item_object(
                     ),
                 );
                 for inner_item in items {
-                    encode_list_item(inner_item, w, opts, indent + 4)?;
+                    encode_list_item(inner_item, w, opts, indent + 2 * opts.indent)?;
                 }
             }
         }
         Value::Object(inner_obj) => {
             w.line(indent, &format!("- {}:", first_key_fmt));
-            if !inner_obj.is_empty() {
-                for (k, v) in inner_obj {
-                    encode_object_field(k, v, w, opts, indent + 4)?;
-                }
-            }
+            encode_object_fields(
+                inner_obj.iter(),
+                &obj_keys(inner_obj),
+                w,
+                opts,
+                indent + 2 * opts.indent,
+            )?;
         }
     }
 
     // Remaining fields at depth+1 (indent + opts.indent)
-    for (k, v) in iter {
-        encode_object_field(k, v, w, opts, indent + opts.indent)?;
-    }
-    Ok(())
+    encode_object_fields(iter, &obj_keys(obj), w, opts, indent + opts.indent)
 }
 
 /// Format a primitive value for inline/tabular output
@@ -707,7 +712,7 @@ fn format_primitive_value(v: &Value, delim: crate::options::Delimiter) -> String
     match v {
         Value::Null => primitives::format_null().to_string(),
         Value::Bool(b) => primitives::format_bool(*b).to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => primitives::format_number(n),
         Value::String(s) => primitives::format_string(s, delim),
         _ => "null".to_string(),
     }
@@ -724,6 +729,9 @@ pub fn is_tabular_array(arr: &[Value]) -> Option<Vec<String>> {
             Value::Object(m) => m,
             _ => return None,
         };
+        if obj.is_empty() {
+            return None;
+        }
         let kset: Vec<String> = obj.keys().cloned().collect();
 
         if let Some(ref ks) = keys {

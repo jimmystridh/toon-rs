@@ -58,13 +58,30 @@ struct StreamingSerializer<'a> {
     indent: usize,
 }
 
-impl<'a> StreamingSerializer<'a> {
-    fn with_indent<'b>(&'b mut self, indent: usize) -> StreamingSerializer<'b> {
-        StreamingSerializer {
-            w: self.w,
-            opts: self.opts,
-            indent,
-        }
+impl StreamingSerializer<'_> {
+    #[cfg(feature = "json")]
+    fn write_root(&mut self, value: &BufferedValue) -> Result<(), SerError> {
+        crate::encode::encoders::encode_value(value, self.w, self.opts, self.indent)
+            .map_err(SerError::custom)
+    }
+
+    #[cfg(feature = "json")]
+    fn write_field(&mut self, key: &str, value: &BufferedValue) -> Result<(), SerError> {
+        crate::encode::encoders::encode_object_field(key, value, self.w, self.opts, self.indent)
+            .map_err(SerError::custom)
+    }
+
+    #[cfg(not(feature = "json"))]
+    fn write_root(&mut self, value: &BufferedValue) -> Result<(), SerError> {
+        encode_root_alloc(value, self.w, self.opts, self.indent);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "json"))]
+    fn write_field(&mut self, key: &str, value: &BufferedValue) -> Result<(), SerError> {
+        let key = primitives::format_key(key);
+        encode_field_alloc(&key, value, self.w, self.opts, self.indent, 1);
+        Ok(())
     }
 }
 
@@ -72,26 +89,10 @@ impl<'a, 'de> Serializer for &'a mut StreamingSerializer<'de> {
     type Ok = ();
     type Error = SerError;
 
-    #[cfg(feature = "json")]
     type SerializeSeq = SeqSer<'a, 'de>;
-    #[cfg(not(feature = "json"))]
-    type SerializeSeq = SeqSerAlloc<'a, 'de>;
-
-    #[cfg(feature = "json")]
     type SerializeTuple = SeqSer<'a, 'de>;
-    #[cfg(not(feature = "json"))]
-    type SerializeTuple = SeqSerAlloc<'a, 'de>;
-
-    #[cfg(feature = "json")]
     type SerializeTupleStruct = SeqSer<'a, 'de>;
-    #[cfg(not(feature = "json"))]
-    type SerializeTupleStruct = SeqSerAlloc<'a, 'de>;
-
-    #[cfg(feature = "json")]
     type SerializeTupleVariant = SeqSer<'a, 'de>;
-    #[cfg(not(feature = "json"))]
-    type SerializeTupleVariant = SeqSerAlloc<'a, 'de>;
-
     type SerializeMap = MapSer<'a, 'de>;
     type SerializeStruct = MapSer<'a, 'de>;
     type SerializeStructVariant = MapSer<'a, 'de>;
@@ -194,28 +195,14 @@ impl<'a, 'de> Serializer for &'a mut StreamingSerializer<'de> {
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        self.w.line_key_only(
-            self.indent,
-            &primitives::format_string(variant, self.opts.delimiter),
-        );
-        let mut child = self.with_indent(self.indent + self.opts.indent);
-        value.serialize(&mut child)
+        self.write_field(variant, &buffer_value(value, self.opts))
     }
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        #[cfg(feature = "json")]
-        {
-            Ok(SeqSer {
-                parent: self,
-                items: Vec::new(),
-            })
-        }
-        #[cfg(not(feature = "json"))]
-        {
-            Ok(SeqSerAlloc {
-                parent: self,
-                items: Vec::new(),
-            })
-        }
+        Ok(SeqSer {
+            parent: self,
+            variant: None,
+            items: Vec::new(),
+        })
     }
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
         self.serialize_seq(Some(len))
@@ -234,7 +221,11 @@ impl<'a, 'de> Serializer for &'a mut StreamingSerializer<'de> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        self.serialize_tuple_struct(variant, len)
+        Ok(SeqSer {
+            parent: self,
+            variant: Some(variant),
+            items: Vec::with_capacity(len),
+        })
     }
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
         Ok(MapSer {
@@ -259,10 +250,9 @@ impl<'a, 'de> Serializer for &'a mut StreamingSerializer<'de> {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        self.w.line_key_only(
-            self.indent,
-            &primitives::format_string(variant, self.opts.delimiter),
-        );
+        self.w
+            .line_key_only(self.indent, &primitives::format_key(variant));
+        self.indent += self.opts.indent;
         Ok(MapSer {
             parent: self,
             next_key: None,
@@ -274,93 +264,43 @@ impl<'a, 'de> Serializer for &'a mut StreamingSerializer<'de> {
 }
 
 #[cfg(feature = "json")]
-struct SeqSer<'a, 'de> {
-    parent: &'a mut StreamingSerializer<'de>,
-    items: Vec<Value>,
+type BufferedValue = Value;
+#[cfg(not(feature = "json"))]
+type BufferedValue = IValue;
+
+fn buffer_value<T: ?Sized + Serialize>(value: &T, opts: &Options) -> BufferedValue {
+    #[cfg(feature = "json")]
+    return crate::ser::value_builder::to_value(value, opts);
+    #[cfg(not(feature = "json"))]
+    return crate::ser::value_builder_alloc::to_value(value, opts);
 }
 
-#[cfg(feature = "json")]
+/// Buffers a sequence, because its header needs the length and the kind of its items.
+struct SeqSer<'a, 'de> {
+    parent: &'a mut StreamingSerializer<'de>,
+    /// The name of the tuple variant that the items belong to
+    variant: Option<&'static str>,
+    items: Vec<BufferedValue>,
+}
+
 impl<'a, 'de> SerializeSeq for SeqSer<'a, 'de> {
     type Ok = ();
     type Error = SerError;
 
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        let val = crate::ser::value_builder::to_value(value, self.parent.opts);
-        self.items.push(val);
+        self.items.push(buffer_value(value, self.parent.opts));
         Ok(())
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        let delim = self.parent.opts.delimiter;
-        let dch = primitives::delimiter_char(delim);
-        let len = self.items.len();
-
-        if let Some(keys) = crate::encode::encoders::is_tabular_array(&self.items) {
-            // Tabular: [N]{f1,f2,...}:
-            let field_cells: Vec<String> = keys.iter().map(|k| primitives::format_key(k)).collect();
-            let header = primitives::format_tabular_header(len, &field_cells, delim);
-            self.parent.w.line(self.parent.indent, &header);
-
-            // Rows at indent+2
-            for item in &self.items {
-                let obj = item.as_object().unwrap();
-                let cells: Vec<String> = keys
-                    .iter()
-                    .map(|k| {
-                        let v = obj.get(k).unwrap();
-                        format_primitive_value_json(v, delim)
-                    })
-                    .collect();
-                let row = join_with_delim(&cells, dch);
-                self.parent
-                    .w
-                    .line(self.parent.indent + self.parent.opts.indent, &row);
-            }
-            Ok(())
-        } else if self.items.is_empty() {
-            // Empty array: [0]:
-            self.parent.w.line(
-                self.parent.indent,
-                &primitives::format_expanded_array_header(0, delim),
-            );
-            Ok(())
-        } else if is_primitive_array_json(&self.items) {
-            // Inline primitive array: [N]: v1,v2,v3
-            let values: Vec<String> = self
-                .items
-                .iter()
-                .map(|v| format_primitive_value_json(v, delim))
-                .collect();
-            let inline = join_with_delim(&values, dch);
-            self.parent.w.line(
-                self.parent.indent,
-                &format!(
-                    "{}: {}",
-                    primitives::format_bracket_segment(len, delim),
-                    inline
-                ),
-            );
-            Ok(())
-        } else {
-            // Mixed array: [N]: with list items
-            self.parent.w.line(
-                self.parent.indent,
-                &primitives::format_expanded_array_header(len, delim),
-            );
-            for item in &self.items {
-                encode_list_item_json(
-                    item,
-                    self.parent.w,
-                    self.parent.opts,
-                    self.parent.indent + self.parent.opts.indent,
-                )?;
-            }
-            Ok(())
+        let items = BufferedValue::Array(self.items);
+        match self.variant {
+            Some(variant) => self.parent.write_field(variant, &items),
+            None => self.parent.write_root(&items),
         }
     }
 }
 
-#[cfg(feature = "json")]
 impl<'a, 'de> SerializeTuple for SeqSer<'a, 'de> {
     type Ok = ();
     type Error = SerError;
@@ -373,7 +313,6 @@ impl<'a, 'de> SerializeTuple for SeqSer<'a, 'de> {
     }
 }
 
-#[cfg(feature = "json")]
 impl<'a, 'de> SerializeTupleStruct for SeqSer<'a, 'de> {
     type Ok = ();
     type Error = SerError;
@@ -386,7 +325,6 @@ impl<'a, 'de> SerializeTupleStruct for SeqSer<'a, 'de> {
     }
 }
 
-#[cfg(feature = "json")]
 impl<'a, 'de> SerializeTupleVariant for SeqSer<'a, 'de> {
     type Ok = ();
     type Error = SerError;
@@ -396,132 +334,6 @@ impl<'a, 'de> SerializeTupleVariant for SeqSer<'a, 'de> {
     }
     fn end(self) -> Result<Self::Ok, Self::Error> {
         SerializeSeq::end(self)
-    }
-}
-
-#[cfg(not(feature = "json"))]
-struct SeqSerAlloc<'a, 'de> {
-    parent: &'a mut StreamingSerializer<'de>,
-    items: Vec<IValue>,
-}
-
-#[cfg(not(feature = "json"))]
-impl<'a, 'de> SerializeSeq for SeqSerAlloc<'a, 'de> {
-    type Ok = ();
-    type Error = SerError;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        let v = crate::ser::value_builder_alloc::to_value(value, self.parent.opts);
-        self.items.push(v);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        let delim = self.parent.opts.delimiter;
-        let dch = primitives::delimiter_char(delim);
-        let len = self.items.len();
-
-        if let Some(keys) = is_tabular_array_alloc(&self.items) {
-            // Tabular: [N]{f1,f2,...}:
-            let field_cells: Vec<String> = keys.iter().map(|k| primitives::format_key(k)).collect();
-            let header = primitives::format_tabular_header(len, &field_cells, delim);
-            self.parent.w.line(self.parent.indent, &header);
-
-            // Rows at indent+2
-            for item in &self.items {
-                let obj = match item {
-                    IValue::Object(pairs) => pairs,
-                    _ => unreachable!(),
-                };
-                let cells: Vec<String> = keys
-                    .iter()
-                    .map(|k| {
-                        let v = obj.iter().find(|(kk, _)| kk == k).map(|(_, v)| v).unwrap();
-                        format_primitive_value_alloc(v, delim)
-                    })
-                    .collect();
-                let row = join_with_delim(&cells, dch);
-                self.parent
-                    .w
-                    .line(self.parent.indent + self.parent.opts.indent, &row);
-            }
-            Ok(())
-        } else if self.items.is_empty() {
-            // Empty array: [0]:
-            self.parent.w.line(
-                self.parent.indent,
-                &primitives::format_expanded_array_header(0, delim),
-            );
-            Ok(())
-        } else if is_primitive_array_alloc(&self.items) {
-            // Inline primitive array: [N]: v1,v2,v3
-            let values: Vec<String> = self
-                .items
-                .iter()
-                .map(|v| format_primitive_value_alloc(v, delim))
-                .collect();
-            let inline = join_with_delim(&values, dch);
-            self.parent.w.line(
-                self.parent.indent,
-                &format!(
-                    "{}: {}",
-                    primitives::format_bracket_segment(len, delim),
-                    inline
-                ),
-            );
-            Ok(())
-        } else {
-            // Mixed array: [N]: with list items
-            self.parent.w.line(
-                self.parent.indent,
-                &primitives::format_expanded_array_header(len, delim),
-            );
-            for item in &self.items {
-                encode_list_item_alloc(
-                    item,
-                    self.parent.w,
-                    self.parent.opts,
-                    self.parent.indent + self.parent.opts.indent,
-                )?;
-            }
-            Ok(())
-        }
-    }
-}
-
-#[cfg(not(feature = "json"))]
-impl<'a, 'de> SerializeTuple for SeqSerAlloc<'a, 'de> {
-    type Ok = ();
-    type Error = SerError;
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "json"))]
-impl<'a, 'de> SerializeTupleStruct for SeqSerAlloc<'a, 'de> {
-    type Ok = ();
-    type Error = SerError;
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "json"))]
-impl<'a, 'de> SerializeTupleVariant for SeqSerAlloc<'a, 'de> {
-    type Ok = ();
-    type Error = SerError;
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(())
     }
 }
 
@@ -568,61 +380,10 @@ impl<'a, 'de> SerializeMap for MapSer<'a, 'de> {
             return Ok(());
         }
 
-        // Try to serialize to Value to detect arrays
-        #[cfg(feature = "json")]
-        {
-            let val = crate::ser::value_builder::to_value(value, self.parent.opts);
-            if let Value::Array(items) = val {
-                // Use spec-compliant keyed array encoding
-                encode_keyed_array_json(
-                    &key_fmt,
-                    &items,
-                    self.parent.w,
-                    self.parent.opts,
-                    self.parent.indent,
-                )?;
-                self.entry_count += 1;
-                return Ok(());
-            }
-            // For objects, use encode_object_field which handles key folding
-            crate::encode::encoders::encode_object_field(
-                &key,
-                &val,
-                self.parent.w,
-                self.parent.opts,
-                self.parent.indent,
-            )
-            .map_err(|e| SerError::custom(e.to_string()))?;
-            self.entry_count += 1;
-            Ok(())
-        }
-
-        #[cfg(not(feature = "json"))]
-        {
-            let val = crate::ser::value_builder_alloc::to_value(value, self.parent.opts);
-            if let IValue::Array(items) = val {
-                // Use spec-compliant keyed array encoding
-                encode_keyed_array_alloc(
-                    &key_fmt,
-                    &items,
-                    self.parent.w,
-                    self.parent.opts,
-                    self.parent.indent,
-                )?;
-                self.entry_count += 1;
-                return Ok(());
-            }
-            // For objects, use the standard key: then nested fields
-            self.parent.w.line_key_only(self.parent.indent, &key_fmt);
-            encode_internal_value_alloc(
-                &val,
-                self.parent.w,
-                self.parent.opts,
-                self.parent.indent + self.parent.opts.indent,
-            )?;
-            self.entry_count += 1;
-            Ok(())
-        }
+        let value = buffer_value(value, self.parent.opts);
+        self.parent.write_field(&key, &value)?;
+        self.entry_count += 1;
+        Ok(())
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -662,7 +423,7 @@ impl<'a, 'de> SerializeStruct for MapSer<'a, 'de> {
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(())
+        SerializeMap::end(self)
     }
 }
 
@@ -683,791 +444,131 @@ impl<'a, 'de> SerializeStructVariant for MapSer<'a, 'de> {
     }
 }
 
-fn join_with_delim(cells: &[String], dch: char) -> String {
-    cells.join(&dch.to_string())
-}
-
-#[cfg(feature = "json")]
-fn is_primitive_array_json(items: &[Value]) -> bool {
-    items.iter().all(|v| {
-        matches!(
-            v,
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
-        )
-    })
-}
-
-#[cfg(feature = "json")]
-fn format_primitive_value_json(v: &Value, delim: crate::options::Delimiter) -> String {
-    match v {
-        Value::Null => primitives::format_null().to_string(),
-        Value::Bool(b) => primitives::format_bool(*b).to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => primitives::format_string(s, delim),
-        _ => "null".to_string(),
-    }
-}
-
-#[cfg(feature = "json")]
-fn encode_list_item_json(
-    item: &Value,
-    w: &mut LineWriter,
-    opts: &Options,
-    indent: usize,
-) -> Result<(), SerError> {
-    match item {
-        Value::Null => w.line_list_item(indent, primitives::format_null()),
-        Value::Bool(b) => w.line_list_item(indent, primitives::format_bool(*b)),
-        Value::Number(n) => w.line_list_item(indent, &n.to_string()),
-        Value::String(s) => w.line_list_item(indent, &primitives::format_string(s, opts.delimiter)),
-        Value::Array(items) => {
-            let len = items.len();
-            let delim = opts.delimiter;
-            let dch = primitives::delimiter_char(delim);
-            if items.is_empty() {
-                w.line_list_item(
-                    indent,
-                    &format!("{}:", primitives::format_bracket_segment(0, delim)),
-                );
-            } else if is_primitive_array_json(items) {
-                let values: Vec<String> = items
-                    .iter()
-                    .map(|v| format_primitive_value_json(v, delim))
-                    .collect();
-                let inline = join_with_delim(&values, dch);
-                w.line_list_item(
-                    indent,
-                    &format!(
-                        "{}: {}",
-                        primitives::format_bracket_segment(len, delim),
-                        inline
-                    ),
-                );
-            } else {
-                w.line_list_item(
-                    indent,
-                    &primitives::format_expanded_array_header(len, delim),
-                );
-                for inner in items {
-                    encode_list_item_json(inner, w, opts, indent + opts.indent)?;
-                }
-            }
-        }
-        Value::Object(obj) => {
-            if obj.is_empty() {
-                w.line(indent, "-");
-                return Ok(());
-            }
-            let mut iter = obj.iter();
-            let (first_key, first_value) = iter.next().unwrap();
-            let first_key_fmt = primitives::format_key(first_key);
-
-            // Special case: first field is a tabular array (§10)
-            if let Value::Array(items) = first_value {
-                if let Some(keys) = crate::encode::encoders::is_tabular_array(items) {
-                    let delim = opts.delimiter;
-                    let dch = primitives::delimiter_char(delim);
-                    let field_cells: Vec<String> =
-                        keys.iter().map(|k| primitives::format_key(k)).collect();
-                    let header = format!(
-                        "{}{}",
-                        first_key_fmt,
-                        primitives::format_tabular_header(items.len(), &field_cells, delim)
-                    );
-                    w.line_list_item(indent, &header);
-
-                    // Rows at indent + 4
-                    for item in items {
-                        let inner_obj = item.as_object().unwrap();
-                        let cells: Vec<String> = keys
-                            .iter()
-                            .map(|k| {
-                                let v = inner_obj.get(k).unwrap();
-                                format_primitive_value_json(v, delim)
-                            })
-                            .collect();
-                        let row = join_with_delim(&cells, dch);
-                        w.line(indent + 4, &row);
-                    }
-
-                    // Remaining fields at depth + 1 (indent + opts.indent)
-                    for (k, v) in iter {
-                        let key_fmt = primitives::format_key(k);
-                        match v {
-                            Value::Null => {
-                                w.line_kv(indent + opts.indent, &key_fmt, primitives::format_null())
-                            }
-                            Value::Bool(b) => w.line_kv(
-                                indent + opts.indent,
-                                &key_fmt,
-                                primitives::format_bool(*b),
-                            ),
-                            Value::Number(n) => {
-                                w.line_kv(indent + opts.indent, &key_fmt, &n.to_string())
-                            }
-                            Value::String(s) => w.line_kv(
-                                indent + opts.indent,
-                                &key_fmt,
-                                &primitives::format_string(s, opts.delimiter),
-                            ),
-                            Value::Array(arr) => {
-                                encode_keyed_array_json(
-                                    &key_fmt,
-                                    arr,
-                                    w,
-                                    opts,
-                                    indent + opts.indent,
-                                )?;
-                            }
-                            Value::Object(_) => {
-                                w.line_key_only(indent + opts.indent, &key_fmt);
-                                crate::encode::encoders::encode_value(v, w, opts, indent + 4)
-                                    .map_err(|e| SerError::custom(e.to_string()))?;
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-
-            // Standard case: first field on hyphen line
-            match first_value {
-                Value::Null => w.line(
-                    indent,
-                    &format!("- {}: {}", first_key_fmt, primitives::format_null()),
-                ),
-                Value::Bool(b) => w.line(
-                    indent,
-                    &format!("- {}: {}", first_key_fmt, primitives::format_bool(*b)),
-                ),
-                Value::Number(n) => w.line(indent, &format!("- {}: {}", first_key_fmt, n)),
-                Value::String(s) => {
-                    let v = primitives::format_string(s, opts.delimiter);
-                    w.line(indent, &format!("- {}: {}", first_key_fmt, v));
-                }
-                Value::Array(items) => {
-                    // Non-tabular array as first field
-                    let len = items.len();
-                    let delim = opts.delimiter;
-                    if items.is_empty() {
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}:",
-                                first_key_fmt,
-                                primitives::format_bracket_segment(0, delim)
-                            ),
-                        );
-                    } else if is_primitive_array_json(items) {
-                        let dch = primitives::delimiter_char(delim);
-                        let values: Vec<String> = items
-                            .iter()
-                            .map(|v| format_primitive_value_json(v, delim))
-                            .collect();
-                        let inline = join_with_delim(&values, dch);
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}: {}",
-                                first_key_fmt,
-                                primitives::format_bracket_segment(len, delim),
-                                inline
-                            ),
-                        );
-                    } else {
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}",
-                                first_key_fmt,
-                                primitives::format_expanded_array_header(len, delim)
-                            ),
-                        );
-                        for inner in items {
-                            encode_list_item_json(inner, w, opts, indent + 4)?;
-                        }
-                    }
-                }
-                Value::Object(inner_obj) => {
-                    w.line(indent, &format!("- {}:", first_key_fmt));
-                    if !inner_obj.is_empty() {
-                        for (k, v) in inner_obj {
-                            let key_fmt = primitives::format_key(k);
-                            match v {
-                                Value::Null => {
-                                    w.line_kv(indent + 4, &key_fmt, primitives::format_null())
-                                }
-                                Value::Bool(b) => {
-                                    w.line_kv(indent + 4, &key_fmt, primitives::format_bool(*b))
-                                }
-                                Value::Number(n) => w.line_kv(indent + 4, &key_fmt, &n.to_string()),
-                                Value::String(s) => w.line_kv(
-                                    indent + 4,
-                                    &key_fmt,
-                                    &primitives::format_string(s, opts.delimiter),
-                                ),
-                                Value::Array(arr) => {
-                                    encode_keyed_array_json(&key_fmt, arr, w, opts, indent + 4)?;
-                                }
-                                Value::Object(_) => {
-                                    w.line_key_only(indent + 4, &key_fmt);
-                                    crate::encode::encoders::encode_value(v, w, opts, indent + 6)
-                                        .map_err(|e| SerError::custom(e.to_string()))?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Remaining fields at depth + 1 (indent + opts.indent)
-            for (k, v) in iter {
-                let key_fmt = primitives::format_key(k);
-                match v {
-                    Value::Null => {
-                        w.line_kv(indent + opts.indent, &key_fmt, primitives::format_null())
-                    }
-                    Value::Bool(b) => {
-                        w.line_kv(indent + opts.indent, &key_fmt, primitives::format_bool(*b))
-                    }
-                    Value::Number(n) => w.line_kv(indent + opts.indent, &key_fmt, &n.to_string()),
-                    Value::String(s) => w.line_kv(
-                        indent + opts.indent,
-                        &key_fmt,
-                        &primitives::format_string(s, opts.delimiter),
-                    ),
-                    Value::Array(arr) => {
-                        encode_keyed_array_json(&key_fmt, arr, w, opts, indent + opts.indent)?;
-                    }
-                    Value::Object(_) => {
-                        w.line_key_only(indent + opts.indent, &key_fmt);
-                        crate::encode::encoders::encode_value(v, w, opts, indent + 4)
-                            .map_err(|e| SerError::custom(e.to_string()))?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Encode a keyed array with spec-compliant format: key[N]: v1,v2 or key[N]{fields}:
-#[cfg(feature = "json")]
-fn encode_keyed_array_json(
-    key: &str,
-    items: &[Value],
-    w: &mut LineWriter,
-    opts: &Options,
-    indent: usize,
-) -> Result<(), SerError> {
-    let len = items.len();
-    let delim = opts.delimiter;
-    let dch = primitives::delimiter_char(delim);
-
-    if items.is_empty() {
-        // Empty array: key[0]:
-        w.line(
-            indent,
-            &format!("{}{}:", key, primitives::format_bracket_segment(0, delim)),
-        );
-        return Ok(());
-    }
-
-    // Check for tabular array
-    if let Some(keys) = crate::encode::encoders::is_tabular_array(items) {
-        let field_cells: Vec<String> = keys.iter().map(|k| primitives::format_key(k)).collect();
-        let header = format!(
-            "{}{}",
-            key,
-            primitives::format_tabular_header(len, &field_cells, delim)
-        );
-        w.line(indent, &header);
-
-        // Rows at indent+2
-        for item in items {
-            let obj = item.as_object().unwrap();
-            let cells: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    let v = obj.get(k).unwrap();
-                    format_primitive_value_json(v, delim)
-                })
-                .collect();
-            let row = join_with_delim(&cells, dch);
-            w.line(indent + opts.indent, &row);
-        }
-        return Ok(());
-    }
-
-    // Check for inline primitive array
-    if is_primitive_array_json(items) {
-        let values: Vec<String> = items
-            .iter()
-            .map(|v| format_primitive_value_json(v, delim))
-            .collect();
-        let inline = join_with_delim(&values, dch);
-        w.line(
-            indent,
-            &format!(
-                "{}{}: {}",
-                key,
-                primitives::format_bracket_segment(len, delim),
-                inline
-            ),
-        );
-        return Ok(());
-    }
-
-    // Mixed/complex array: key[N]: with list items
-    w.line(
-        indent,
-        &format!(
-            "{}{}",
-            key,
-            primitives::format_expanded_array_header(len, delim)
-        ),
-    );
-    for item in items {
-        encode_list_item_json(item, w, opts, indent + opts.indent)?;
-    }
-    Ok(())
-}
-
 #[cfg(not(feature = "json"))]
-fn is_primitive_array_alloc(items: &[IValue]) -> bool {
-    items.iter().all(|v| v.is_primitive())
-}
-
-#[cfg(not(feature = "json"))]
-fn format_primitive_value_alloc(v: &IValue, delim: crate::options::Delimiter) -> String {
+fn format_primitive_alloc(v: &IValue, opts: &Options) -> String {
     match v {
-        IValue::Null => primitives::format_null().to_string(),
         IValue::Bool(b) => primitives::format_bool(*b).to_string(),
         IValue::Number(n) => n.to_string(),
-        IValue::String(s) => primitives::format_string(s, delim),
-        _ => "null".to_string(),
+        IValue::String(s) => primitives::format_string(s, opts.delimiter),
+        _ => primitives::format_null().to_string(),
     }
 }
 
 #[cfg(not(feature = "json"))]
-fn encode_list_item_alloc(
-    item: &IValue,
+fn join_primitives_alloc<'v>(values: impl Iterator<Item = &'v IValue>, opts: &Options) -> String {
+    let cells: Vec<String> = values.map(|v| format_primitive_alloc(v, opts)).collect();
+    cells.join(&primitives::delimiter_char(opts.delimiter).to_string())
+}
+
+/// The columns, if `items` are objects with the same keys and only primitive values.
+#[cfg(not(feature = "json"))]
+fn table_columns_alloc(items: &[IValue]) -> Option<Vec<&str>> {
+    let IValue::Object(first) = items.first()? else {
+        return None;
+    };
+    let columns: Vec<&str> = first.iter().map(|(k, _)| k.as_str()).collect();
+    let fits = |item: &IValue| match item {
+        IValue::Object(fields) => {
+            fields.len() == columns.len()
+                && fields.iter().all(|(_, v)| v.is_primitive())
+                && columns.iter().all(|c| fields.iter().any(|(k, _)| k == c))
+        }
+        _ => false,
+    };
+    (!columns.is_empty() && items.iter().all(fits)).then_some(columns)
+}
+
+#[cfg(not(feature = "json"))]
+fn encode_root_alloc(v: &IValue, w: &mut LineWriter, opts: &Options, indent: usize) {
+    match v {
+        IValue::Array(items) => encode_array_alloc("", items, w, opts, indent, 1),
+        IValue::Object(fields) => encode_fields_alloc(fields, w, opts, indent),
+        _ => w.line(indent, &format_primitive_alloc(v, opts)),
+    }
+}
+
+#[cfg(not(feature = "json"))]
+fn encode_fields_alloc(
+    fields: &[(String, IValue)],
     w: &mut LineWriter,
     opts: &Options,
     indent: usize,
-) -> Result<(), SerError> {
-    match item {
-        IValue::Null => w.line_list_item(indent, primitives::format_null()),
-        IValue::Bool(b) => w.line_list_item(indent, primitives::format_bool(*b)),
-        IValue::Number(n) => w.line_list_item(indent, &n.to_string()),
-        IValue::String(s) => {
-            w.line_list_item(indent, &primitives::format_string(s, opts.delimiter))
-        }
-        IValue::Array(items) => {
-            let len = items.len();
-            let delim = opts.delimiter;
-            let dch = primitives::delimiter_char(delim);
-            if items.is_empty() {
-                w.line_list_item(
-                    indent,
-                    &format!("{}:", primitives::format_bracket_segment(0, delim)),
-                );
-            } else if is_primitive_array_alloc(items) {
-                let values: Vec<String> = items
-                    .iter()
-                    .map(|v| format_primitive_value_alloc(v, delim))
-                    .collect();
-                let inline = join_with_delim(&values, dch);
-                w.line_list_item(
-                    indent,
-                    &format!(
-                        "{}: {}",
-                        primitives::format_bracket_segment(len, delim),
-                        inline
-                    ),
-                );
-            } else {
-                w.line_list_item(
-                    indent,
-                    &primitives::format_expanded_array_header(len, delim),
-                );
-                for inner in items {
-                    encode_list_item_alloc(inner, w, opts, indent + opts.indent)?;
-                }
-            }
-        }
-        IValue::Object(pairs) => {
-            if pairs.is_empty() {
-                w.line(indent, "-");
-                return Ok(());
-            }
-            let mut iter = pairs.iter();
-            let (first_key, first_value) = iter.next().unwrap();
-            let first_key_fmt = primitives::format_key(first_key);
-
-            // Special case: first field is a tabular array (§10)
-            if let IValue::Array(items) = first_value {
-                if let Some(keys) = is_tabular_array_alloc(items) {
-                    let delim = opts.delimiter;
-                    let dch = primitives::delimiter_char(delim);
-                    let field_cells: Vec<String> =
-                        keys.iter().map(|k| primitives::format_key(k)).collect();
-                    let header = format!(
-                        "{}{}",
-                        first_key_fmt,
-                        primitives::format_tabular_header(items.len(), &field_cells, delim)
-                    );
-                    w.line_list_item(indent, &header);
-
-                    // Rows at indent + 4
-                    for item in items {
-                        let obj = match item {
-                            IValue::Object(p) => p,
-                            _ => unreachable!(),
-                        };
-                        let cells: Vec<String> = keys
-                            .iter()
-                            .map(|k| {
-                                let v = obj.iter().find(|(kk, _)| kk == k).map(|(_, v)| v).unwrap();
-                                format_primitive_value_alloc(v, delim)
-                            })
-                            .collect();
-                        let row = join_with_delim(&cells, dch);
-                        w.line(indent + 4, &row);
-                    }
-
-                    // Remaining fields at depth + 1 (indent + opts.indent)
-                    for (k, v) in iter {
-                        let key_fmt = primitives::format_key(k);
-                        match v {
-                            IValue::Null => {
-                                w.line_kv(indent + opts.indent, &key_fmt, primitives::format_null())
-                            }
-                            IValue::Bool(b) => w.line_kv(
-                                indent + opts.indent,
-                                &key_fmt,
-                                primitives::format_bool(*b),
-                            ),
-                            IValue::Number(n) => {
-                                w.line_kv(indent + opts.indent, &key_fmt, &n.to_string())
-                            }
-                            IValue::String(s) => w.line_kv(
-                                indent + opts.indent,
-                                &key_fmt,
-                                &primitives::format_string(s, opts.delimiter),
-                            ),
-                            IValue::Array(arr) => {
-                                encode_keyed_array_alloc(
-                                    &key_fmt,
-                                    arr,
-                                    w,
-                                    opts,
-                                    indent + opts.indent,
-                                )?;
-                            }
-                            IValue::Object(_) => {
-                                w.line_key_only(indent + opts.indent, &key_fmt);
-                                encode_internal_value_alloc(v, w, opts, indent + 4)?;
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-
-            // Standard case: first field on hyphen line
-            match first_value {
-                IValue::Null => w.line(
-                    indent,
-                    &format!("- {}: {}", first_key_fmt, primitives::format_null()),
-                ),
-                IValue::Bool(b) => w.line(
-                    indent,
-                    &format!("- {}: {}", first_key_fmt, primitives::format_bool(*b)),
-                ),
-                IValue::Number(n) => w.line(indent, &format!("- {}: {}", first_key_fmt, n)),
-                IValue::String(s) => {
-                    let v = primitives::format_string(s, opts.delimiter);
-                    w.line(indent, &format!("- {}: {}", first_key_fmt, v));
-                }
-                IValue::Array(items) => {
-                    // Non-tabular array as first field
-                    let len = items.len();
-                    let delim = opts.delimiter;
-                    if items.is_empty() {
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}:",
-                                first_key_fmt,
-                                primitives::format_bracket_segment(0, delim)
-                            ),
-                        );
-                    } else if is_primitive_array_alloc(items) {
-                        let dch = primitives::delimiter_char(delim);
-                        let values: Vec<String> = items
-                            .iter()
-                            .map(|v| format_primitive_value_alloc(v, delim))
-                            .collect();
-                        let inline = join_with_delim(&values, dch);
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}: {}",
-                                first_key_fmt,
-                                primitives::format_bracket_segment(len, delim),
-                                inline
-                            ),
-                        );
-                    } else {
-                        w.line(
-                            indent,
-                            &format!(
-                                "- {}{}",
-                                first_key_fmt,
-                                primitives::format_expanded_array_header(len, delim)
-                            ),
-                        );
-                        for inner in items {
-                            encode_list_item_alloc(inner, w, opts, indent + 4)?;
-                        }
-                    }
-                }
-                IValue::Object(inner_obj) => {
-                    w.line(indent, &format!("- {}:", first_key_fmt));
-                    if !inner_obj.is_empty() {
-                        for (k, v) in inner_obj {
-                            let key_fmt = primitives::format_key(k);
-                            match v {
-                                IValue::Null => {
-                                    w.line_kv(indent + 4, &key_fmt, primitives::format_null())
-                                }
-                                IValue::Bool(b) => {
-                                    w.line_kv(indent + 4, &key_fmt, primitives::format_bool(*b))
-                                }
-                                IValue::Number(n) => {
-                                    w.line_kv(indent + 4, &key_fmt, &n.to_string())
-                                }
-                                IValue::String(s) => w.line_kv(
-                                    indent + 4,
-                                    &key_fmt,
-                                    &primitives::format_string(s, opts.delimiter),
-                                ),
-                                IValue::Array(arr) => {
-                                    encode_keyed_array_alloc(&key_fmt, arr, w, opts, indent + 4)?;
-                                }
-                                IValue::Object(_) => {
-                                    w.line_key_only(indent + 4, &key_fmt);
-                                    encode_internal_value_alloc(v, w, opts, indent + 6)?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Remaining fields at depth + 1 (indent + opts.indent)
-            for (k, v) in iter {
-                let key_fmt = primitives::format_key(k);
-                match v {
-                    IValue::Null => {
-                        w.line_kv(indent + opts.indent, &key_fmt, primitives::format_null())
-                    }
-                    IValue::Bool(b) => {
-                        w.line_kv(indent + opts.indent, &key_fmt, primitives::format_bool(*b))
-                    }
-                    IValue::Number(n) => w.line_kv(indent + opts.indent, &key_fmt, &n.to_string()),
-                    IValue::String(s) => w.line_kv(
-                        indent + opts.indent,
-                        &key_fmt,
-                        &primitives::format_string(s, opts.delimiter),
-                    ),
-                    IValue::Array(arr) => {
-                        encode_keyed_array_alloc(&key_fmt, arr, w, opts, indent + opts.indent)?;
-                    }
-                    IValue::Object(_) => {
-                        w.line_key_only(indent + opts.indent, &key_fmt);
-                        encode_internal_value_alloc(v, w, opts, indent + 4)?;
-                    }
-                }
-            }
-        }
+) {
+    for (key, value) in fields {
+        encode_field_alloc(&primitives::format_key(key), value, w, opts, indent, 1);
     }
-    Ok(())
 }
 
-/// Encode a keyed array with spec-compliant format (alloc version)
+/// Writes `lead` and `value`, with what is nested in it `depth` levels deeper.
 #[cfg(not(feature = "json"))]
-fn encode_keyed_array_alloc(
-    key: &str,
+fn encode_field_alloc(
+    lead: &str,
+    value: &IValue,
+    w: &mut LineWriter,
+    opts: &Options,
+    indent: usize,
+    depth: usize,
+) {
+    match value {
+        IValue::Array(items) => encode_array_alloc(lead, items, w, opts, indent, depth),
+        IValue::Object(fields) => {
+            w.line_key_only(indent, lead);
+            encode_fields_alloc(fields, w, opts, indent + depth * opts.indent);
+        }
+        _ => w.line_kv(indent, lead, &format_primitive_alloc(value, opts)),
+    }
+}
+
+/// Writes `lead`, the array header and the items, those on their own lines `depth` levels deeper.
+#[cfg(not(feature = "json"))]
+fn encode_array_alloc(
+    lead: &str,
     items: &[IValue],
     w: &mut LineWriter,
     opts: &Options,
     indent: usize,
-) -> Result<(), SerError> {
-    let len = items.len();
-    let delim = opts.delimiter;
-    let dch = primitives::delimiter_char(delim);
-
-    if items.is_empty() {
-        w.line(
-            indent,
-            &format!("{}{}:", key, primitives::format_bracket_segment(0, delim)),
-        );
-        return Ok(());
-    }
-
-    // Check for tabular array
-    if let Some(keys) = is_tabular_array_alloc(items) {
-        let field_cells: Vec<String> = keys.iter().map(|k| primitives::format_key(k)).collect();
-        let header = format!(
-            "{}{}",
-            key,
-            primitives::format_tabular_header(len, &field_cells, delim)
-        );
-        w.line(indent, &header);
-
+    depth: usize,
+) {
+    let child_indent = indent + depth * opts.indent;
+    let length = primitives::format_bracket_segment(items.len(), opts.delimiter);
+    if let Some(columns) = table_columns_alloc(items) {
+        let names: Vec<String> = columns.iter().map(|c| primitives::format_key(c)).collect();
+        let names = primitives::format_fields_segment(&names, opts.delimiter);
+        w.line(indent, &format!("{lead}{length}{names}:"));
         for item in items {
-            let obj = match item {
-                IValue::Object(pairs) => pairs,
-                _ => unreachable!(),
+            let IValue::Object(fields) = item else {
+                continue;
             };
-            let cells: Vec<String> = keys
+            let cells = columns
                 .iter()
-                .map(|k| {
-                    let v = obj.iter().find(|(kk, _)| kk == k).map(|(_, v)| v).unwrap();
-                    format_primitive_value_alloc(v, delim)
-                })
-                .collect();
-            let row = join_with_delim(&cells, dch);
-            w.line(indent + opts.indent, &row);
+                .filter_map(|c| fields.iter().find(|(k, _)| k == c).map(|(_, v)| v));
+            w.line(child_indent, &join_primitives_alloc(cells, opts));
         }
-        return Ok(());
-    }
-
-    // Check for inline primitive array
-    if is_primitive_array_alloc(items) {
-        let values: Vec<String> = items
-            .iter()
-            .map(|v| format_primitive_value_alloc(v, delim))
-            .collect();
-        let inline = join_with_delim(&values, dch);
-        w.line(
-            indent,
-            &format!(
-                "{}{}: {}",
-                key,
-                primitives::format_bracket_segment(len, delim),
-                inline
-            ),
-        );
-        return Ok(());
-    }
-
-    // Mixed array
-    w.line(
-        indent,
-        &format!(
-            "{}{}",
-            key,
-            primitives::format_expanded_array_header(len, delim)
-        ),
-    );
-    for item in items {
-        encode_list_item_alloc(item, w, opts, indent + opts.indent)?;
-    }
-    Ok(())
-}
-
-// --- helpers for non-json path ---
-#[cfg(not(feature = "json"))]
-fn is_tabular_array_alloc(arr: &[IValue]) -> Option<Vec<String>> {
-    if arr.is_empty() {
-        return None;
-    }
-    let mut keys: Option<Vec<String>> = None;
-    for v in arr {
-        let obj = match v {
-            IValue::Object(pairs) => pairs,
-            _ => return None,
-        };
-        let mut kset: Vec<String> = obj.iter().map(|(k, _)| k.clone()).collect();
-        kset.sort();
-        if let Some(ref ks) = keys {
-            if *ks != kset {
-                return None;
-            }
-        } else {
-            keys = Some(kset);
-        }
-        for (_, vv) in obj.iter() {
-            if !vv.is_primitive() {
-                return None;
-            }
+    } else if !items.is_empty() && items.iter().all(IValue::is_primitive) {
+        let values = join_primitives_alloc(items.iter(), opts);
+        w.line_kv(indent, &format!("{lead}{length}"), &values);
+    } else {
+        w.line_key_only(indent, &format!("{lead}{length}"));
+        for item in items {
+            encode_list_item_alloc(item, w, opts, child_indent);
         }
     }
-    keys
 }
 
 #[cfg(not(feature = "json"))]
-fn encode_internal_value_alloc(
-    v: &IValue,
-    w: &mut LineWriter,
-    opts: &Options,
-    indent: usize,
-) -> Result<(), SerError> {
-    match v {
-        IValue::Null => {
-            w.line(indent, primitives::format_null());
-        }
-        IValue::Bool(b) => {
-            w.line(indent, primitives::format_bool(*b));
-        }
-        IValue::Number(n) => {
-            w.line(indent, &n.to_string());
-        }
-        IValue::String(s) => {
-            w.line(indent, &primitives::format_string(s, opts.delimiter));
-        }
-        IValue::Array(items) => {
-            for item in items {
-                if item.is_primitive() {
-                    match item {
-                        IValue::Null => w.line_list_item(indent, primitives::format_null()),
-                        IValue::Bool(b) => w.line_list_item(indent, primitives::format_bool(*b)),
-                        IValue::Number(n) => w.line_list_item(indent, &n.to_string()),
-                        IValue::String(s) => {
-                            w.line_list_item(indent, &primitives::format_string(s, opts.delimiter))
-                        }
-                        _ => {}
-                    }
-                } else {
-                    w.line(indent, "-");
-                    encode_internal_value_alloc(item, w, opts, indent + opts.indent)?;
-                }
+fn encode_list_item_alloc(item: &IValue, w: &mut LineWriter, opts: &Options, indent: usize) {
+    match item {
+        IValue::Array(items) => encode_array_alloc("- ", items, w, opts, indent, 1),
+        IValue::Object(fields) => match fields.split_first() {
+            Some(((key, value), rest)) => {
+                let lead = format!("- {}", primitives::format_key(key));
+                encode_field_alloc(&lead, value, w, opts, indent, 2);
+                encode_fields_alloc(rest, w, opts, indent + opts.indent);
             }
-        }
-        IValue::Object(pairs) => {
-            for (k, val) in pairs {
-                let key = primitives::format_string(k, opts.delimiter);
-                if val.is_primitive() {
-                    match val {
-                        IValue::Null => w.line_kv(indent, &key, primitives::format_null()),
-                        IValue::Bool(b) => w.line_kv(indent, &key, primitives::format_bool(*b)),
-                        IValue::Number(n) => w.line_kv(indent, &key, &n.to_string()),
-                        IValue::String(s) => {
-                            w.line_kv(indent, &key, &primitives::format_string(s, opts.delimiter))
-                        }
-                        _ => {}
-                    }
-                } else {
-                    w.line_key_only(indent, &key);
-                    encode_internal_value_alloc(val, w, opts, indent + opts.indent)?;
-                }
-            }
-        }
+            None => w.line(indent, "-"),
+        },
+        _ => w.line_list_item(indent, &format_primitive_alloc(item, opts)),
     }
-    Ok(())
 }
 
 fn try_scalar_to_string<T: ?Sized + Serialize>(
