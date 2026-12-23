@@ -42,7 +42,7 @@ fn is_valid_identifier(s: &str) -> bool {
 
 /// Marker character used to indicate a key came from a quoted string with dots.
 /// This is a zero-width space (U+200B) which is stripped before output.
-const QUOTED_DOT_MARKER: char = '\u{200B}';
+pub(crate) const QUOTED_DOT_MARKER: char = '\u{200B}';
 
 /// Check if a key should be expanded (unquoted and all segments are valid identifiers).
 fn should_expand_key(key: &str) -> bool {

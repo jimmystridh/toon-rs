@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLine<'a> {
     pub indent: usize,
+    /// The whole line without its indentation and trailing spaces.
+    pub body: &'a str,
     pub kind: LineKind<'a>,
 }
 
@@ -28,7 +30,7 @@ fn leading_spaces(s: &str) -> usize {
 
 #[inline]
 #[cfg(feature = "perf_memchr")]
-fn find_unquoted_colon(s: &str) -> Option<usize> {
+pub(crate) fn find_unquoted_colon(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut in_str = false;
     let mut escape = false;
@@ -79,7 +81,7 @@ fn find_unquoted_colon(s: &str) -> Option<usize> {
 
 #[inline]
 #[cfg(not(feature = "perf_memchr"))]
-fn find_unquoted_colon(s: &str) -> Option<usize> {
+pub(crate) fn find_unquoted_colon(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut in_str = false;
     let mut escape = false;
@@ -114,66 +116,55 @@ fn find_unquoted_colon(s: &str) -> Option<usize> {
 }
 
 pub fn scan<'a>(input: &'a str) -> Vec<ParsedLine<'a>> {
-    let mut out = Vec::new();
-    for raw in input.split_inclusive('\n') {
-        let line = raw.trim_end_matches('\n');
-        let indent = leading_spaces(line);
-        let body = &line[indent..];
-        if body.is_empty() {
-            out.push(ParsedLine {
+    input
+        .split_inclusive('\n')
+        .map(|raw| {
+            let line = raw.trim_end_matches('\n');
+            let indent = leading_spaces(line);
+            // A tab stays: it can delimit an empty last cell
+            let body = line[indent..].trim_end_matches([' ', '\r']);
+            ParsedLine {
                 indent,
-                kind: LineKind::Blank,
-            });
-            continue;
-        }
-        if let Some(rest) = body.strip_prefix("- ") {
-            out.push(ParsedLine {
-                indent,
-                kind: LineKind::ListItem { value: Some(rest) },
-            });
-            continue;
-        }
-        if body == "-" {
-            out.push(ParsedLine {
-                indent,
-                kind: LineKind::ListItem { value: None },
-            });
-            continue;
-        }
-        if body.starts_with('@') {
-            // Table header line; treat entire line as scalar
-            out.push(ParsedLine {
-                indent,
-                kind: LineKind::Scalar(body),
-            });
-            continue;
-        }
-        if let Some(idx) = find_unquoted_colon(body) {
-            let (k, v) = body.split_at(idx);
-            let after = &v[1..];
-            let after_trimmed = trim_ascii(after);
-            if after_trimmed.is_empty() {
-                out.push(ParsedLine {
-                    indent,
-                    kind: LineKind::KeyOnly { key: k },
-                });
-            } else {
-                out.push(ParsedLine {
-                    indent,
-                    kind: LineKind::KeyValue {
-                        key: k,
-                        value: trim_ascii_start(after),
-                    },
-                });
+                body,
+                kind: classify(body),
             }
-            continue;
-        }
-        out.push(ParsedLine {
-            indent,
-            kind: LineKind::Scalar(body),
-        });
+        })
+        .collect()
+}
+
+fn classify(body: &str) -> LineKind<'_> {
+    if body.is_empty() {
+        return LineKind::Blank;
     }
-    out
+    if body == "-" {
+        return LineKind::ListItem { value: None };
+    }
+    if let Some(rest) = body.strip_prefix("- ") {
+        return LineKind::ListItem {
+            value: Some(trim_ascii_start(rest)),
+        };
+    }
+    if is_legacy_table_header(body) {
+        return LineKind::Scalar(body);
+    }
+    let Some(colon) = find_unquoted_colon(body) else {
+        return LineKind::Scalar(body);
+    };
+    let key = trim_ascii(&body[..colon]);
+    let after = &body[colon + 1..];
+    if trim_ascii(after).is_empty() {
+        LineKind::KeyOnly { key }
+    } else {
+        LineKind::KeyValue {
+            key,
+            value: trim_ascii_start(after),
+        }
+    }
+}
+
+/// Whether `body` starts like a table header from before v3.0: `@` and a delimiter.
+pub(crate) fn is_legacy_table_header(body: &str) -> bool {
+    matches!(body.as_bytes(), [b'@', b',' | b'\t' | b'|', ..])
 }
 
 fn trim_ascii(s: &str) -> &str {

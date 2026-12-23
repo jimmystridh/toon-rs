@@ -1,4 +1,7 @@
-use crate::decode::scanner::{LineKind, ParsedLine, scan};
+use crate::decode::path_expand::QUOTED_DOT_MARKER;
+use crate::decode::scanner::{
+    LineKind, ParsedLine, find_unquoted_colon, is_legacy_table_header, scan,
+};
 
 #[cfg(not(feature = "std"))]
 use alloc::{
@@ -8,32 +11,26 @@ use alloc::{
 };
 
 use crate::number::has_forbidden_leading_zeros;
+use crate::options::{ExpandPaths, Options};
 use crate::value::{Number, Value};
 
 pub struct Parser<'a> {
     lines: Vec<ParsedLine<'a>>,
     idx: usize,
     strict: bool,
+    indent_size: usize,
+    /// Whether `expand_paths` runs next and needs to tell quoted keys from dotted paths.
+    mark_literal_keys: bool,
     error: Option<crate::error::Error>,
 }
 
 impl<'a> Parser<'a> {
     pub fn from_input(input: &'a str) -> Self {
-        Self {
-            lines: scan(input),
-            idx: 0,
-            strict: false,
-            error: None,
-        }
+        Self::from_lines(scan(input), false)
     }
 
     pub fn from_input_with_strict(input: &'a str, strict: bool) -> Self {
-        Self {
-            lines: scan(input),
-            idx: 0,
-            strict,
-            error: None,
-        }
+        Self::from_lines(scan(input), strict)
     }
 
     pub fn from_lines(lines: Vec<ParsedLine<'a>>, strict: bool) -> Self {
@@ -41,6 +38,8 @@ impl<'a> Parser<'a> {
             lines,
             idx: 0,
             strict,
+            indent_size: 2,
+            mark_literal_keys: false,
             error: None,
         }
     }
@@ -69,8 +68,36 @@ impl<'a> Parser<'a> {
         self.lines.get(i)
     }
 
+    /// The indentation of the next line with content, if that line is nested below `indent`.
+    fn child_indent(&self, indent: usize) -> Option<usize> {
+        self.lines[self.idx.min(self.lines.len())..]
+            .iter()
+            .find(|line| !matches!(line.kind, LineKind::Blank))
+            .map(|line| line.indent)
+            .filter(|&child| child > indent)
+    }
+
+    fn fail(&mut self, line: usize, message: String) {
+        if self.error.is_none() {
+            self.error = Some(crate::error::Error::Syntax { line, message });
+        }
+    }
+
+    /// In strict mode, refuses blank lines between line index `start` and the current line.
+    fn refuse_blanks_since(&mut self, start: usize, message: &str) {
+        if !self.strict {
+            return;
+        }
+        let blank = self.lines[start..self.idx]
+            .iter()
+            .position(|line| matches!(line.kind, LineKind::Blank));
+        if let Some(offset) = blank {
+            self.fail(start + offset + 1, message.to_string());
+        }
+    }
+
     fn parse_scalar_token(&mut self, s: &str) -> Value {
-        self.parse_scalar_token_at_line(s, self.idx)
+        self.parse_scalar_token_at_line(trim_ascii(s), self.idx)
     }
 
     fn parse_scalar_token_at_line(&mut self, s: &str, line_no: usize) -> Value {
@@ -80,12 +107,7 @@ impl<'a> Parser<'a> {
                 Err(e) if self.error.is_none() => {
                     self.error = Some(crate::error::Error::Syntax {
                         line: line_no,
-                        message: match e {
-                            StringParseError::Unterminated => "unterminated string".to_string(),
-                            StringParseError::InvalidEscape => {
-                                "invalid escape sequence".to_string()
-                            }
-                        },
+                        message: e.message(),
                     });
                     // Return an empty string as a fallback
                     return Value::String(String::new());
@@ -120,32 +142,25 @@ impl<'a> Parser<'a> {
         match classify_numeric_hint(s) {
             Some(NumHint::Float) => {
                 if let Ok(f) = s.parse::<f64>() {
-                    // Normalize integer-valued floats to integers
-                    // Use f % 1.0 instead of f.fract() for no_std compatibility
-                    if f.is_finite() && f % 1.0 == 0.0 {
-                        if f >= 0.0 {
-                            return Value::Number(Number::U64(f as u64));
-                        } else {
-                            return Value::Number(Number::I64(f as i64));
-                        }
+                    if let Some(number) = number_from_f64(f) {
+                        return Value::Number(number);
                     }
-                    return Value::Number(Number::F64(f));
                 }
             }
             Some(NumHint::IntSigned) => {
                 if let Ok(i) = s.parse::<i64>() {
                     return Value::Number(Number::I64(i));
                 }
-                if let Ok(f) = s.parse::<f64>() {
-                    return Value::Number(Number::F64(f));
+                if let Some(number) = s.parse().ok().and_then(number_from_f64) {
+                    return Value::Number(number);
                 }
             }
             Some(NumHint::IntUnsigned) => {
                 if let Ok(u) = s.parse::<u64>() {
                     return Value::Number(Number::U64(u));
                 }
-                if let Ok(f) = s.parse::<f64>() {
-                    return Value::Number(Number::F64(f));
+                if let Some(number) = s.parse().ok().and_then(number_from_f64) {
+                    return Value::Number(number);
                 }
             }
             None => {}
@@ -158,171 +173,98 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_key_token_at_line(&mut self, k: &str, line_no: usize) -> String {
-        if k.starts_with('"') {
-            match try_unescape_json_string(k) {
-                Ok(st) => {
-                    // If this quoted key contains a dot, mark it to prevent path expansion
-                    // by prefixing with a zero-width space (U+200B)
-                    if st.contains('.') {
-                        let mut marked = String::with_capacity(st.len() + 3);
-                        marked.push('\u{200B}');
-                        marked.push_str(&st);
-                        return marked;
-                    }
-                    return st;
-                }
-                Err(e) if self.error.is_none() => {
-                    self.error = Some(crate::error::Error::Syntax {
-                        line: line_no,
-                        message: match e {
-                            StringParseError::Unterminated => "unterminated string".to_string(),
-                            StringParseError::InvalidEscape => {
-                                "invalid escape sequence".to_string()
-                            }
-                        },
-                    });
-                    return String::new();
-                }
-                Err(_) => return String::new(),
+        if !k.starts_with('"') {
+            return self.mark_if_literal(k.to_string(), false);
+        }
+        match try_unescape_json_string(k) {
+            Ok(key) => self.mark_if_literal(key, true),
+            Err(e) => {
+                self.fail(line_no, e.message());
+                String::new()
             }
         }
-        k.to_string()
+    }
+
+    /// Marks a key that `expand_paths` must keep whole. It takes one marker off again.
+    fn mark_if_literal(&self, mut key: String, quoted: bool) -> String {
+        let could_expand = quoted && key.contains('.');
+        if self.mark_literal_keys && (could_expand || key.starts_with(QUOTED_DOT_MARKER)) {
+            key.insert(0, QUOTED_DOT_MARKER);
+        }
+        key
     }
 
     fn parse_array(&mut self, indent: usize) -> Value {
         let mut arr = Vec::new();
-        let mut inside_array = false;
+        let mut previous_item = None;
         loop {
-            // In strict mode, error on blank lines inside arrays (only if next non-blank is still part of this array)
-            if self.strict && inside_array {
-                if let Some(bl) = self.peek() {
-                    if matches!(bl.kind, LineKind::Blank) {
-                        // Look ahead past blanks to see if next content is still at this array's indent
-                        let saved_idx = self.idx;
-                        self.skip_blanks();
-                        let is_inside = if let Some(next) = self.peek() {
-                            next.indent == indent && matches!(next.kind, LineKind::ListItem { .. })
-                        } else {
-                            false
-                        };
-                        self.idx = saved_idx; // Restore position
-                        if is_inside {
-                            let line_no = self.idx + 1;
-                            self.error = Some(crate::error::Error::Syntax {
-                                line: line_no,
-                                message: "blank line inside array".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
             self.skip_blanks();
-            let (take, item_val): (bool, Option<&str>) = if let Some(line) = self.peek() {
-                if line.indent != indent {
-                    break;
-                }
-                match &line.kind {
-                    LineKind::ListItem { value } => (true, *value),
-                    _ => (false, None),
-                }
-            } else {
-                break;
+            let value = match self.peek() {
+                Some(line) if line.indent == indent => match line.kind {
+                    LineKind::ListItem { value } => value,
+                    _ => break,
+                },
+                _ => break,
             };
-            if !take {
-                break;
+            if let Some(start) = previous_item {
+                self.refuse_blanks_since(start, "blank line inside array");
             }
-            inside_array = true;
+            previous_item = Some(self.idx);
             self.next();
-            if let Some(vs) = item_val {
-                // 1) Support array headers embedded in list item values, e.g. "- [N]:" or "- [N]{fields}: ..."
-                if is_array_header_line(vs) || vs.starts_with('[') {
-                    if let Some(header) = parse_array_header(vs) {
-                        // If header has a key, this is a keyed array as first field of list-item object
-                        if let Some(ref key) = header.key {
-                            let key_parsed = self.parse_key_token(key);
-                            let child_indent = indent + 2;
-                            let mut map: Vec<(String, Value)> = Vec::new();
-                            let v = self.parse_keyed_array_value(&header);
-                            map.push((key_parsed, v));
-                            // Parse any additional fields at child indent
-                            if let Value::Object(mut rest) = self.parse_object(child_indent) {
-                                map.append(&mut rest);
-                            }
-                            arr.push(Value::Object(map));
-                            continue;
-                        }
-                        // No key - this is an inline array like "- [N]{fields}:"
-                        if let Some(ref fields) = header.fields {
-                            let header_line_no = self.idx; // Already consumed the header
-                            let row_indent = self.peek().map(|l| l.indent).unwrap_or(indent + 2);
-                            let fields_refs: Vec<&str> =
-                                fields.iter().map(|s| s.as_str()).collect();
-                            arr.push(self.parse_tabular_rows(
-                                header.length,
-                                header.delimiter,
-                                &fields_refs,
-                                row_indent,
-                                header_line_no,
-                            ));
-                            continue;
-                        }
-                        if let Some(ref inline) = header.inline_values {
-                            if !inline.is_empty() {
-                                let values = split_delim_aware(inline, header.delimiter);
-                                arr.push(Value::Array(
-                                    values
-                                        .into_iter()
-                                        .map(|v| self.parse_scalar_token(v))
-                                        .collect(),
-                                ));
-                                continue;
-                            }
-                        }
-                        // Empty array: [0]: produces []
-                        if header.length == 0 {
-                            arr.push(Value::Array(Vec::new()));
-                            continue;
-                        }
-                        // Expanded array header: parse nested list items at child indent
-                        let child_indent = self.peek().map(|l| l.indent).unwrap_or(indent + 2);
-                        arr.push(self.parse_array(child_indent));
-                        continue;
-                    }
-                }
-                // 2) Support object-as-list-item with first field on the hyphen line: "- key: value"
-                if let Some((kraw, vraw)) = split_kv_quote_aware(vs) {
-                    let key = self.parse_key_token(kraw);
-                    let child_indent = indent + 2;
-                    let mut map: Vec<(String, Value)> = Vec::new();
-                    if vraw.is_empty() {
-                        // Value on following indented lines
-                        let v = self.parse_node(child_indent);
-                        map.push((key, v));
-                    } else {
-                        map.push((key, self.parse_scalar_token(vraw)));
-                    }
-                    // Parse any additional fields at child indent and merge
-                    if let Value::Object(mut rest) = self.parse_object(child_indent) {
-                        map.append(&mut rest);
-                    }
-                    arr.push(Value::Object(map));
-                    continue;
-                }
-                // 3) Fallback: treat as scalar list item
-                arr.push(self.parse_scalar_token(vs));
-            } else {
-                // Bare "-" list item - check if there are children
-                let child_indent = indent + 2;
-                let child_val = self.parse_node(child_indent);
-                // If parse_node returns Null (no children), this is an empty object
-                if matches!(child_val, Value::Null) {
-                    arr.push(Value::Object(Vec::new()));
-                } else {
-                    arr.push(child_val);
-                }
-            }
+            arr.push(match value {
+                Some(value) => self.parse_list_item(value, indent),
+                None => match self.child_indent(indent) {
+                    Some(child_indent) => self.parse_node(child_indent),
+                    None => Value::Object(Vec::new()),
+                },
+            });
         }
         Value::Array(arr)
+    }
+
+    /// Parses a list item from `text`, which follows a hyphen at `indent`.
+    fn parse_list_item(&mut self, text: &str, indent: usize) -> Value {
+        if let Some(header) = parse_array_header(text) {
+            let key = header.key.as_ref().map(|key| self.parse_key_token(key));
+            let value = self.parse_array_body(&header, indent);
+            return match key {
+                Some(key) => self.parse_list_item_object(key, value, indent),
+                None => value,
+            };
+        }
+        if let Some((key, value)) = split_kv_quote_aware(text) {
+            let key = self.parse_key_token(key);
+            let value = if value.is_empty() {
+                // Anything at this object's own indentation is its next field, not a child
+                self.parse_nested_value(indent + self.indent_size)
+            } else {
+                self.parse_scalar_token(value)
+            };
+            return self.parse_list_item_object(key, value, indent);
+        }
+        self.parse_scalar_token(text)
+    }
+
+    /// Adds the fields below the hyphen line to the one that is on it.
+    fn parse_list_item_object(&mut self, key: String, value: Value, indent: usize) -> Value {
+        let mut fields = Vec::new();
+        fields.push((key, value));
+        let mut field_indent = indent + self.indent_size;
+        if !self.strict {
+            field_indent = self.child_indent(indent).unwrap_or(field_indent);
+        }
+        if let Value::Object(mut rest) = self.parse_object(field_indent) {
+            fields.append(&mut rest);
+        }
+        Value::Object(fields)
+    }
+
+    /// Parses what is nested below a `key:` line at `indent`; nothing means an empty object.
+    fn parse_nested_value(&mut self, indent: usize) -> Value {
+        match self.child_indent(indent) {
+            Some(child_indent) => self.parse_node(child_indent),
+            None => Value::Object(Vec::new()),
+        }
     }
 
     fn parse_object(&mut self, indent: usize) -> Value {
@@ -342,7 +284,7 @@ impl<'a> Parser<'a> {
                                         .as_ref()
                                         .map(|k| self.parse_key_token(k))
                                         .unwrap_or_default();
-                                    let v = self.parse_keyed_array_value(&header);
+                                    let v = self.parse_array_body(&header, indent);
                                     map.push((k, v));
                                     continue;
                                 }
@@ -370,15 +312,14 @@ impl<'a> Parser<'a> {
             match (key_opt, val_opt) {
                 (Some(kref), Some(vref)) => {
                     // Check if this is a keyed array header like "key[3]: 1,2,3"
-                    let combined = format!("{}: {}", kref, vref);
-                    if let Some(header) = parse_array_header(&combined) {
+                    if let Some(header) = parse_header_line(kref, vref) {
                         self.next();
                         let k = header
                             .key
                             .as_ref()
                             .map(|k| self.parse_key_token(k))
                             .unwrap_or_default();
-                        let v = self.parse_keyed_array_value(&header);
+                        let v = self.parse_array_body(&header, indent);
                         map.push((k, v));
                         continue;
                     }
@@ -390,21 +331,24 @@ impl<'a> Parser<'a> {
                 }
                 (Some(kref), None) => {
                     // Check if this is an array header like "key[3]:" or "key[2]{id,name}:"
-                    if let Some(header) = parse_array_header(&format!("{}:", kref)) {
+                    if let Some(header) = parse_header_line(kref, "") {
                         self.next();
                         let k = header
                             .key
                             .as_ref()
                             .map(|k| self.parse_key_token(k))
                             .unwrap_or_default();
-                        let v = self.parse_keyed_array_value(&header);
+                        let v = self.parse_array_body(&header, indent);
                         map.push((k, v));
                         continue;
                     }
                     self.next();
                     let k = self.parse_key_token(kref);
-                    // Detect actual child indent from next line (supports non-multiple indentation in non-strict mode)
-                    let child_indent = self.peek().map(|l| l.indent).unwrap_or(indent + 2);
+                    let Some(child_indent) = self.child_indent(indent) else {
+                        map.push((k, Value::Object(Vec::new())));
+                        continue;
+                    };
+                    self.skip_blanks();
                     let mut handled = false;
                     if let Some(nl) = self.peek() {
                         if nl.indent == child_indent && nl.indent > indent {
@@ -584,12 +528,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         let v = self.parse_node(child_indent);
-                        // If key: has no children, produce empty object instead of null
-                        if matches!(v, Value::Null) {
-                            map.push((k, Value::Object(Vec::new())));
-                        } else {
-                            map.push((k, v));
-                        }
+                        map.push((k, v));
                     }
                 }
                 _ => break,
@@ -608,7 +547,7 @@ impl<'a> Parser<'a> {
         };
 
         // Check if this is a tabular array header
-        if let Some(s) = s_opt {
+        if let Some(s) = s_opt.filter(|s| is_legacy_table_header(s)) {
             if let Some((dch, header_str)) = parse_header(s) {
                 // This is a tabular header, parse it as a root-level tabular array
                 if self.strict && !(dch == ',' || dch == '\t' || dch == '|') {
@@ -768,78 +707,13 @@ impl<'a> Parser<'a> {
         }
         let indent = line.indent;
 
-        // Check for array headers at this indent level
-        {
-            match &line.kind {
-                LineKind::KeyOnly { key } => {
-                    // Check for empty collections
-                    if *key == "[0]" {
-                        self.next();
-                        return Value::Array(Vec::new());
-                    }
-                    if *key == "{0}" {
-                        self.next();
-                        return Value::Object(Vec::new());
-                    }
-
-                    // Check for array headers like [N]: or [N]{fields}:
-                    if key.starts_with('[') {
-                        let with_colon = format!("{}:", key);
-                        if let Some(header) = parse_array_header(&with_colon) {
-                            // This is a root-level array at this indent
-                            if header.key.is_none() {
-                                let header_line_no = self.idx + 1;
-                                self.next();
-                                if let Some(ref fields) = header.fields {
-                                    let fields_refs: Vec<&str> =
-                                        fields.iter().map(|s| s.as_str()).collect();
-                                    return self.parse_tabular_rows(
-                                        header.length,
-                                        header.delimiter,
-                                        &fields_refs,
-                                        indent + 2,
-                                        header_line_no,
-                                    );
-                                }
-                                if let Some(ref inline) = header.inline_values {
-                                    if !inline.is_empty() {
-                                        let values = split_delim_aware(inline, header.delimiter);
-                                        return Value::Array(
-                                            values
-                                                .into_iter()
-                                                .map(|v| self.parse_scalar_token(v))
-                                                .collect(),
-                                        );
-                                    }
-                                }
-                                return self.parse_array(indent);
-                            }
-                        }
-                    }
-                }
-                LineKind::KeyValue { key, value } if key.starts_with('[') => {
-                    // Check for inline root arrays like [N]: v1,v2
-                    let combined = format!("{}: {}", key, value);
-                    if let Some(header) = parse_array_header(&combined) {
-                        if header.key.is_none() {
-                            self.next();
-                            if let Some(ref inline) = header.inline_values {
-                                if !inline.is_empty() {
-                                    let values = split_delim_aware(inline, header.delimiter);
-                                    return Value::Array(
-                                        values
-                                            .into_iter()
-                                            .map(|v| self.parse_scalar_token(v))
-                                            .collect(),
-                                    );
-                                }
-                            }
-                            return Value::Array(Vec::new());
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if line.body == "{0}:" {
+            self.next();
+            return Value::Object(Vec::new());
+        }
+        if let Some(header) = parse_array_header(line.body).filter(|h| h.key.is_none()) {
+            self.next();
+            return self.parse_array_body(&header, indent);
         }
 
         match &line.kind {
@@ -857,264 +731,110 @@ impl<'a> Parser<'a> {
             return Value::Object(Vec::new());
         }
 
-        // Check for root-level array headers: [N]:, [N]{fields}:, etc.
-        if let Some(line) = self.peek() {
-            if line.indent == 0 {
-                match &line.kind {
-                    LineKind::KeyOnly { key } => {
-                        // Check for empty object {0}:
-                        if *key == "{0}" {
-                            self.next();
-                            return Value::Object(Vec::new());
-                        }
-
-                        // Try to parse as root array header (only when keyless)
-                        if is_array_header_line(key) || key.starts_with('[') {
-                            let with_colon = format!("{}:", key);
-                            if let Some(header) = parse_array_header(&with_colon) {
-                                if header.key.is_none() {
-                                    return self.parse_root_array_with_header(header);
-                                }
-                            }
-                        }
-                    }
-                    LineKind::KeyValue { key, value } => {
-                        // Handle inline root arrays like "[N]: v1,v2" (only when keyless)
-                        let combined = format!("{}: {}", key, value);
-                        if is_array_header_line(&combined) || key.starts_with('[') {
-                            if let Some(header) = parse_array_header(&combined) {
-                                if header.key.is_none() {
-                                    return self.parse_root_array_with_header(header);
-                                }
-                            }
-                        }
-                    }
-                    LineKind::Scalar(s) if is_array_header_line(s) || s.starts_with('[') => {
-                        // Scalar might be a complete header with inline values
-                        if let Some(header) = parse_array_header(s) {
-                            return self.parse_root_array_with_header(header);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         let indent = self.peek().unwrap().indent;
         let result = self.parse_node(indent);
 
-        // In strict mode, check for multiple root-level scalars
-        if self.strict && self.error.is_none() {
+        if self.strict {
             self.skip_blanks();
-            if let Some(next_line) = self.peek() {
-                if next_line.indent == indent {
-                    if let LineKind::Scalar(_) = &next_line.kind {
-                        // Two scalars at root level in strict mode is an error
-                        self.error = Some(crate::error::Error::Syntax {
-                            line: self.idx + 1,
-                            message: "two primitives at root depth in strict mode".to_string(),
-                        });
-                    }
-                }
+            if let Some(line) = self.peek() {
+                let is_scalar = line.indent == indent && matches!(line.kind, LineKind::Scalar(_));
+                let message = if is_scalar {
+                    "two primitives at root depth in strict mode"
+                } else {
+                    "unexpected content after the end of the value"
+                };
+                self.fail(self.idx + 1, message.to_string());
             }
         }
 
         result
     }
 
-    fn parse_root_array_with_header(&mut self, header: ArrayHeader) -> Value {
-        let line_no = self.idx + 1;
-        self.next(); // Consume header line
-
-        if let Some(ref fields) = header.fields {
-            // Tabular array - rows at indent 2
-            let fields_refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-            return self.parse_tabular_rows(
-                header.length,
-                header.delimiter,
-                &fields_refs,
-                2,
-                line_no,
-            );
-        }
-
-        if let Some(ref inline) = header.inline_values {
-            if !inline.is_empty() {
-                // Inline primitive array
-                let values = split_delim_aware(inline, header.delimiter);
-                // Validate array length
-                if values.len() != header.length {
-                    self.error = Some(crate::error::Error::Syntax {
-                        line: line_no,
-                        message: format!(
-                            "array length mismatch: header declares {} elements but found {}",
-                            header.length,
-                            values.len()
-                        ),
-                    });
-                }
-                return Value::Array(
-                    values
-                        .into_iter()
-                        .map(|v| self.parse_scalar_token(v))
-                        .collect(),
-                );
-            }
-        }
-
-        // Expanded array with list items at indent 2
-        self.parse_array_with_length_check(2, header.length, line_no)
-    }
-
-    /// Parse the value for a keyed array header
-    fn parse_keyed_array_value(&mut self, header: &ArrayHeader) -> Value {
+    /// Parses the values, rows or items of an array whose header line is at `indent`.
+    fn parse_array_body(&mut self, header: &ArrayHeader, indent: usize) -> Value {
         let header_line_no = self.idx; // Header was already consumed
 
-        // In strict mode, check for delimiter mismatch between bracket and brace
-        if self.strict && header.fields_delimiter_mismatch && self.error.is_none() {
-            self.error = Some(crate::error::Error::Syntax {
-                line: header_line_no,
-                message: "mismatched delimiter between bracket and brace fields".to_string(),
-            });
-        }
-
-        // If there are fields, it's a tabular array
-        if let Some(ref fields) = header.fields {
-            // Get current indent to determine row indent
-            let row_indent = self.peek().map(|l| l.indent).unwrap_or(2);
-            let fields_refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-            return self.parse_tabular_rows(
-                header.length,
-                header.delimiter,
-                &fields_refs,
-                row_indent,
+        if self.strict && header.fields_delimiter_mismatch {
+            self.fail(
                 header_line_no,
+                "mismatched delimiter between bracket and brace fields".to_string(),
             );
         }
 
-        // If there are inline values, parse them
-        if let Some(ref inline) = header.inline_values {
-            if !inline.is_empty() {
-                let values = split_delim_aware(inline, header.delimiter);
-                // Validate array length
-                if values.len() != header.length && self.error.is_none() {
-                    self.error = Some(crate::error::Error::Syntax {
-                        line: header_line_no,
-                        message: format!(
-                            "array length mismatch: header declares {} elements but found {}",
-                            header.length,
-                            values.len()
-                        ),
-                    });
-                }
-                return Value::Array(
-                    values
-                        .into_iter()
-                        .map(|v| self.parse_scalar_token(v))
-                        .collect(),
-                );
-            }
+        let child_indent = self
+            .child_indent(indent)
+            .unwrap_or(indent + self.indent_size);
+
+        if let Some(ref fields) = header.fields {
+            return self.parse_tabular_rows(header, fields, child_indent, header_line_no);
         }
 
-        // Otherwise, parse list items at child indent
-        let child_indent = self.peek().map(|l| l.indent).unwrap_or(2);
+        if let Some(inline) = header.inline_values.as_ref().filter(|v| !v.is_empty()) {
+            let values = split_delim_aware(inline, header.delimiter);
+            if values.len() != header.length {
+                self.fail(
+                    header_line_no,
+                    format!(
+                        "array length mismatch: header declares {} elements but found {}",
+                        header.length,
+                        values.len()
+                    ),
+                );
+            }
+            return Value::Array(
+                values
+                    .into_iter()
+                    .map(|v| self.parse_scalar_token(v))
+                    .collect(),
+            );
+        }
+
         self.parse_array_with_length_check(child_indent, header.length, header_line_no)
     }
 
     /// Parse tabular rows at the given indent level
     fn parse_tabular_rows(
         &mut self,
-        expected_count: usize,
-        delimiter: char,
-        fields: &[&str],
+        header: &ArrayHeader,
+        fields: &[String],
         row_indent: usize,
         header_line_no: usize,
     ) -> Value {
+        let delimiter = header.delimiter;
         let header_keys: Vec<String> = fields.iter().map(|f| self.parse_key_token(f)).collect();
         let expected_cells = header_keys.len();
 
         let mut rows: Vec<Value> = Vec::new();
-        let mut inside_table = false;
+        let mut previous_row = None;
 
         loop {
-            // In strict mode, error on blank lines inside tabular arrays
-            if self.strict && inside_table {
-                if let Some(bl) = self.peek() {
-                    if matches!(bl.kind, LineKind::Blank) {
-                        // Look ahead to see if next content is still part of this table
-                        let saved_idx = self.idx;
-                        self.skip_blanks();
-                        let is_inside = if let Some(next) = self.peek() {
-                            next.indent == row_indent && matches!(next.kind, LineKind::Scalar(_))
-                        } else {
-                            false
-                        };
-                        self.idx = saved_idx;
-                        if is_inside {
-                            let line_no = self.idx + 1;
-                            self.error = Some(crate::error::Error::Syntax {
-                                line: line_no,
-                                message: "blank line inside table".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
             self.skip_blanks();
-
-            let Some(line) = self.peek() else {
-                break;
+            let row_text = match self.peek() {
+                Some(line) if line.indent == row_indent && is_table_row(line, delimiter) => {
+                    line.body
+                }
+                _ => break,
             };
-
-            // Rows must be at the expected indent level
-            if line.indent != row_indent {
-                break;
+            if let Some(start) = previous_row {
+                self.refuse_blanks_since(start, "blank line inside table");
             }
-
-            // Row line should be a scalar (raw delimited values)
-            let row_text = match &line.kind {
-                LineKind::Scalar(s) => *s,
-                LineKind::KeyValue { .. } => {
-                    // Could be a key:value line that signals end of rows
-                    break;
-                }
-                LineKind::KeyOnly { .. } | LineKind::ListItem { .. } => {
-                    // These indicate end of tabular rows
-                    break;
-                }
-                LineKind::Blank => {
-                    self.next();
-                    continue;
-                }
-            };
-
-            inside_table = true;
+            previous_row = Some(self.idx);
             let row_line_no = self.idx + 1;
             self.next();
 
-            // In strict mode, check if row uses a different delimiter than declared
-            if self.strict && self.error.is_none() && check_delimiter_mismatch(row_text, delimiter)
-            {
-                self.error = Some(crate::error::Error::Syntax {
-                    line: row_line_no,
-                    message:
-                        "delimiter mismatch: row uses different delimiter than header declares"
-                            .to_string(),
-                });
-            }
-
             let cells = split_delim_aware(row_text, delimiter);
-
-            // Validate cell count matches header field count
-            if cells.len() != expected_cells && self.error.is_none() {
-                self.error = Some(crate::error::Error::Syntax {
-                    line: row_line_no,
-                    message: format!(
+            if cells.len() != expected_cells {
+                let message = if self.strict && check_delimiter_mismatch(row_text, delimiter) {
+                    "delimiter mismatch: row uses different delimiter than header declares"
+                        .to_string()
+                } else {
+                    format!(
                         "tabular row has {} values but header declares {} fields",
                         cells.len(),
                         expected_cells
-                    ),
-                });
+                    )
+                };
+                self.fail(row_line_no, message);
             }
 
             let mut om: Vec<(String, Value)> = Vec::with_capacity(header_keys.len());
@@ -1125,16 +845,15 @@ impl<'a> Parser<'a> {
             rows.push(Value::Object(om));
         }
 
-        // Validate row count matches header length
-        if rows.len() != expected_count && self.error.is_none() {
-            self.error = Some(crate::error::Error::Syntax {
-                line: header_line_no,
-                message: format!(
+        if rows.len() != header.length {
+            self.fail(
+                header_line_no,
+                format!(
                     "tabular array has {} rows but header declares {}",
                     rows.len(),
-                    expected_count
+                    header.length
                 ),
-            });
+            );
         }
 
         Value::Array(rows)
@@ -1187,12 +906,53 @@ pub struct ArrayHeader {
     pub fields_delimiter_mismatch: bool, // True if fields use a different delimiter than declared
 }
 
+/// Whether a line where a row can be is one, and not the next `key: value` (§9.3).
+fn is_table_row(line: &ParsedLine, delimiter: char) -> bool {
+    match line.kind {
+        LineKind::Scalar(_) => true,
+        LineKind::KeyValue { key, .. } | LineKind::KeyOnly { key } => {
+            split_delim_aware(key, delimiter).len() > 1
+        }
+        LineKind::ListItem { .. } | LineKind::Blank => false,
+    }
+}
+
+/// The number for `f`, as an integer where it is one, or `None` if it is out of range.
+fn number_from_f64(f: f64) -> Option<Number> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if !f.is_finite() {
+        return None;
+    }
+    // `f % 1.0` because `f.fract()` needs std
+    if f % 1.0 != 0.0 {
+        return Some(Number::F64(f));
+    }
+    Some(if (0.0..2.0 * TWO_POW_63).contains(&f) {
+        Number::U64(f as u64)
+    } else if (-TWO_POW_63..0.0).contains(&f) {
+        Number::I64(f as i64)
+    } else {
+        Number::F64(f)
+    })
+}
+
+/// Parses the line `key: value` as an array header, if it is one.
+fn parse_header_line(key: &str, value: &str) -> Option<ArrayHeader> {
+    if !key.contains('[') {
+        return None;
+    }
+    parse_array_header(&format!("{}: {}", key, value))
+}
+
 /// Parse a spec-compliant array header: key[N<delim?>]{fields}:[ values]
 /// Returns None if not a valid array header
 fn parse_array_header(s: &str) -> Option<ArrayHeader> {
     // Find the bracket that represents the array length, skipping any brackets inside quotes
     let bracket_start = find_unquoted_bracket(s)?;
     let bracket_end = find_matching_bracket(s, bracket_start)?;
+    if find_unquoted_colon(s)? < bracket_start {
+        return None; // The bracket is part of the value
+    }
 
     // Key is everything before the bracket (may be empty for root arrays)
     let key_part = trim_ascii(&s[..bracket_start]);
@@ -1741,7 +1501,23 @@ pub fn parse_to_internal_value_from_lines<'a>(
     lines: Vec<ParsedLine<'a>>,
     strict: bool,
 ) -> Result<Value, crate::error::Error> {
-    let mut p = Parser::from_lines(lines, strict);
+    parse_document_with(Parser::from_lines(lines, strict))
+}
+
+/// Parses `lines` for `options`. With path expansion on, the result must go to `expand_paths`.
+pub(crate) fn parse_with_options(
+    lines: Vec<ParsedLine<'_>>,
+    options: &Options,
+) -> Result<Value, crate::error::Error> {
+    let mut p = Parser::from_lines(lines, options.strict);
+    if options.indent > 0 {
+        p.indent_size = options.indent;
+    }
+    p.mark_literal_keys = options.expand_paths == ExpandPaths::Safe;
+    parse_document_with(p)
+}
+
+fn parse_document_with(mut p: Parser<'_>) -> Result<Value, crate::error::Error> {
     let v = p.parse_document();
     if let Some(err) = p.error {
         Err(err)
@@ -1751,13 +1527,7 @@ pub fn parse_to_internal_value_from_lines<'a>(
 }
 
 pub fn parse_to_value_with_strict(input: &str, strict: bool) -> Result<Value, crate::error::Error> {
-    let mut p = Parser::from_input_with_strict(input, strict);
-    let v = p.parse_document();
-    if let Some(err) = p.error {
-        Err(err)
-    } else {
-        Ok(v)
-    }
+    parse_document_with(Parser::from_input_with_strict(input, strict))
 }
 
 #[cfg(feature = "json")]
@@ -1794,6 +1564,18 @@ fn to_json_value(v: Value) -> serde_json::Value {
 enum StringParseError {
     Unterminated,
     InvalidEscape,
+    TextAfterEnd,
+}
+
+impl StringParseError {
+    fn message(&self) -> String {
+        match self {
+            StringParseError::Unterminated => "unterminated string",
+            StringParseError::InvalidEscape => "invalid escape sequence",
+            StringParseError::TextAfterEnd => "unexpected text after the closing quote",
+        }
+        .to_string()
+    }
 }
 
 fn try_unescape_json_string(s: &str) -> Result<String, StringParseError> {
@@ -1833,6 +1615,8 @@ fn try_unescape_json_string(s: &str) -> Result<String, StringParseError> {
                 }
                 Some(_) => return Err(StringParseError::InvalidEscape),
             }
+        } else if ch == '"' {
+            return Err(StringParseError::TextAfterEnd);
         } else {
             out.push(ch);
         }
