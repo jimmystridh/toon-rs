@@ -30,8 +30,6 @@ chrono = ["dep:chrono", "std"]
 # Optional performance micro-optimizations
 perf_memchr = ["dep:memchr"]
 perf_smallvec = ["dep:smallvec"]
-# Direct deserializer (no intermediate Value)
-de_direct = []
 # Faster numeric parsing via lexical-core (optional)
 perf_lexical = ["dep:lexical-core"]
 

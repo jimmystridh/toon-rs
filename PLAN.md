@@ -2,7 +2,7 @@
 
 Goal: Complete, spec-conformant Rust implementation of TOON with serde integration and a CLI, modeled after serde’s repository structure.
 
-Status: Core library, CLI, serde integration implemented; decode optimized with zero-copy scanner and direct deserializer (feature-gated).
+Status: Core library, CLI, serde integration implemented; decode optimized with a zero-copy scanner.
 
 ## Milestones and tasks
 
@@ -49,7 +49,7 @@ Status: Core library, CLI, serde integration implemented; decode optimized with 
 
 - [x] M8 Performance (post-conformance)
   - [x] Criterion benches for decode; baseline compare docs
-  - [x] Micro-optimizations (memchr/smallvec/lexical; direct de)
+  - [x] Micro-optimizations (memchr/smallvec/lexical)
 
 - [ ] M9 Optional: no_std path (alloc/std features)
 

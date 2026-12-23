@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serde", feature = "de_direct"))]
+#![cfg(feature = "serde")]
 use serde::Deserialize;
 use toon_rs::{Options, decode_from_str};
 
@@ -46,7 +46,7 @@ struct WrapB {
 
 #[test]
 fn hyphen_tabular_header_then_sibling() {
-    let s = "items[1]:\n  - users[2]{id,name}:\n    - 1,Ada\n    - 2,Bob\n    status: done\n";
+    let s = "items[1]:\n  - users[2]{id,name}:\n      1,Ada\n      2,Bob\n    status: done\n";
     let v: WrapB = decode_from_str(s, &Options::default()).unwrap();
     assert_eq!(v.items[0].users.len(), 2);
     assert_eq!(
@@ -80,7 +80,7 @@ struct WrapUnicode {
 #[test]
 fn hyphen_tabular_unicode_header() {
     let header = '\u{0085}';
-    let s = format!("items[1]:\n  - table[1]{{\"\",{header}}}:\n    - null,null\n");
+    let s = format!("items[1]:\n  - table[1]{{\"\",{header}}}:\n      null,null\n");
     let v: WrapUnicode = decode_from_str(&s, &Options::default()).unwrap();
     assert_eq!(v.items.len(), 1);
     assert_eq!(v.items[0].table.len(), 1);

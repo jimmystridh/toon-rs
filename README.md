@@ -41,7 +41,6 @@ TOON automatically detects when arrays contain uniform objects and renders them 
 ## Features
 
 - Zero-copy scanner and parser (borrowed slices) for fast decode
-- Direct serde::Deserializer over the scanner (feature `de_direct`)
 - Smart tabular arrays — CSV-like rows under a `[N]{fields}:` header for uniform object arrays
 - Strict mode — Optional validation for production-grade data integrity
 - Streaming serialization — Memory-efficient encoding of large datasets
@@ -65,7 +64,6 @@ Per the TOON v1.4 specification, this implementation normalizes host values to t
 - Out-of-range numeric literals rely on Rust’s `f64` semantics when decoding; overflow produces ±infinity, which the encoder will subsequently normalize to `null` unless the application handles them explicitly.
 
 Feature flags:
-- `de_direct` — enable direct Deserializer (bypasses intermediate JSON Value)
 - `perf_memchr` — faster scanning/splitting via memchr
 - `perf_smallvec` — reduce small allocations in hot paths
 - `perf_lexical` — faster numeric parsing via lexical-core
@@ -242,15 +240,15 @@ See [examples/web/README.md](examples/web/README.md) for details.
 
 ## Performance
 
-Criterion benchmarks (decode) with optional perf features and direct deserializer produce large gains on typical datasets. To run:
+Criterion benchmarks (decode) with optional perf features produce large gains on typical datasets. To run:
 
 ```bash
 # Save a baseline
 cargo bench --bench decode_bench -- --sample-size 200 --measurement-time 10 --warm-up-time 5 --save-baseline before
 
-# Compare after enabling direct + perf features
+# Compare after enabling perf features
 cargo bench --bench decode_bench \
-  --features "de_direct perf_memchr perf_smallvec" \
+  --features "perf_memchr perf_smallvec" \
   -- --sample-size 200 --measurement-time 10 --warm-up-time 5 --baseline before
 ```
 
@@ -386,7 +384,7 @@ We welcome contributions! Here's how to get started:
 - Expand alloc/no-std smoke tests that don't rely on `serde_json` to catch regressions early
 - Add a “Feature matrix & testing” section that explains the default/perf/no-std bundles and which commands exercise them
 - Expose lower-level APIs (around `LineWriter`) for users who want tabular control without going through `serde_json::Value`
-- Add Criterion benchmarks for the streaming serializer path to quantify perf flags such as `perf_smallvec` and `de_direct`
+- Add Criterion benchmarks for the streaming serializer path to quantify perf flags such as `perf_smallvec`
 
 ## Roadmap
 

@@ -3,19 +3,10 @@
 #[cfg(not(feature = "std"))]
 use alloc::{format, string::String, vec::Vec};
 
-#[cfg(all(feature = "de_direct", feature = "json"))]
-use core::any::TypeId;
-
 use serde::de::{self, DeserializeOwned, IntoDeserializer, MapAccess, SeqAccess};
 
 use crate::value::{Number, Value};
 use crate::{Result, options::Options};
-
-#[cfg(feature = "de_direct")]
-pub mod direct;
-
-#[cfg(all(feature = "de_direct", feature = "json"))]
-use serde_json::Value as JsonValue;
 
 #[derive(Debug)]
 pub struct DeError {
@@ -241,26 +232,7 @@ impl<'de> de::VariantAccess<'de> for Deserializer {
     }
 }
 
-pub fn from_str<T: DeserializeOwned + 'static>(s: &str, options: &Options) -> Result<T> {
-    #[cfg(feature = "de_direct")]
-    {
-        #[cfg(feature = "json")]
-        {
-            if TypeId::of::<T>() == TypeId::of::<JsonValue>() {
-                return from_str_via_internal_value(s, options);
-            }
-        }
-        crate::de::direct::from_str(s, options)
-    }
-
-    #[cfg(not(feature = "de_direct"))]
-    {
-        from_str_via_internal_value(s, options)
-    }
-}
-
-#[cfg_attr(all(feature = "de_direct", not(feature = "json")), allow(dead_code))]
-fn from_str_via_internal_value<T: DeserializeOwned>(s: &str, options: &Options) -> Result<T> {
+pub fn from_str<T: DeserializeOwned>(s: &str, options: &Options) -> Result<T> {
     let lines = crate::decode::scanner::scan(s);
     if options.strict {
         // Collect raw lines for tab detection

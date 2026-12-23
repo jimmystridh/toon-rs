@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serde", not(feature = "de_direct")))]
+#![cfg(feature = "serde")]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::Debug;
 use toon_rs::{Options, decode_from_str, encode_to_string};
@@ -54,7 +54,7 @@ fn shapes() -> Vec<Shape> {
     ]
 }
 
-fn assert_round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug + 'static>(value: &T) {
+fn assert_round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
     let toon = encode_to_string(value, &Options::default()).unwrap();
     let back: T = decode_from_str(&toon, &Options::default())
         .unwrap_or_else(|e| panic!("{e} for {value:?}:\n{toon}"));
