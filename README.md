@@ -77,16 +77,16 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-toon = "0.1"
+toon = { package = "toon-rs", version = "3.1" }
 
 # Optional: DateTime serialization
-toon = { version = "0.1", features = ["chrono"] }
+toon = { package = "toon-rs", version = "3.1", features = ["chrono"] }
 ```
 
 ### CLI
 
 ```bash
-cargo install toon-cli
+cargo install --git https://github.com/jimmystridh/toon-rs toon-cli
 
 # Or run from source
 cargo install --path crates/toon-cli
