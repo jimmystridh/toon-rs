@@ -66,10 +66,7 @@ pub(crate) fn has_forbidden_leading_zeros(token: &str) -> bool {
         return false;
     }
     let second = token.as_bytes()[1];
-    if second == b'.' || second == b'e' || second == b'E' {
-        return false;
-    }
-    true
+    !(second == b'.' || second == b'e' || second == b'E')
 }
 
 fn expand_exponent(mantissa: &str, exp: i32) -> String {
